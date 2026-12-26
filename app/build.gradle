@@ -9,7 +9,7 @@ android {
         targetSdk 34
         versionCode 1
         versionName '1.0'
-        manifestPlaceholders = [MAPS_API_KEY: System.getenv('MAPS_API_KEY') ?: '']
+        manifestPlaceholders = [MAPS_API_KEY: System.getenv('MAPS_API_KEY') ?: 'AIzaSyBZ4pQ0J1nfxH7n75zdBfKjjCJZ49L77WM']
     }
     signingConfigs {
         debug {
