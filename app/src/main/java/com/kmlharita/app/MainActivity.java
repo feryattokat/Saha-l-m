@@ -3,6 +3,8 @@ package com.kmlharita.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Location;
@@ -49,7 +51,7 @@ public class MainActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         button(bar, "Aç", this::chooseFile);
         button(bar, "Konumum", this::showMyLocation);
-        button(bar, "Kaydet", this::saveMyLocation);
+        button(bar, "Ölç", () -> js("toggleMeasure()"));
         button(bar, "Dışa aktar", this::export);
         button(bar, "Görünüm", this::nextMapType);
         root.addView(bar);
@@ -97,16 +99,33 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 ready = true;
                 if (pending != null) open(pending); else draw(current != null);
-                if (here != null) js("setMe(" + here.getLatitude() + "," + here.getLongitude() + ",false)");
+                if (here != null) sendLocation(false);
             });
         }
 
-        @JavascriptInterface public void tap(String name, double lat, double lng) {
-            runOnUiThread(() -> ask(title(name), lat, lng));
+        @JavascriptInterface public void savePoint(double lat, double lng) {
+            runOnUiThread(() -> addPoint(lat, lng));
         }
 
-        @JavascriptInterface public void longPress(double lat, double lng) {
-            runOnUiThread(() -> MainActivity.this.longPress(lat, lng));
+        @JavascriptInterface public void navigate(double lat, double lng) {
+            runOnUiThread(() -> MainActivity.this.navigate(lat, lng));
+        }
+
+        @JavascriptInterface public void copy(String text) {
+            runOnUiThread(() -> {
+                getSystemService(ClipboardManager.class)
+                        .setPrimaryClip(ClipData.newPlainText("Nokta", text));
+                toast("Kopyalandı");
+            });
+        }
+
+        @JavascriptInterface public void remove(int index) {
+            runOnUiThread(() -> {
+                if (index < 0 || index >= myPoints.size()) return;
+                myPoints.remove(index);
+                storeMyPoints();
+                draw(false);
+            });
         }
     }
 
@@ -120,10 +139,6 @@ public class MainActivity extends Activity {
         b.setTextSize(11);
         b.setOnClickListener(v -> action.run());
         bar.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
-    }
-
-    private static String title(Object tag) {
-        return tag == null || tag.toString().isEmpty() ? "Seçilen yer" : tag.toString();
     }
 
     private void chooseFile() {
@@ -153,7 +168,7 @@ public class MainActivity extends Activity {
         JSONArray all = new JSONArray();
         try {
             for (Kml.Shape s : fileShapes) all.put(json(s, false));
-            for (Kml.Shape s : myPoints) all.put(json(s, true));
+            for (int i = 0; i < myPoints.size(); i++) all.put(json(myPoints.get(i), true).put("i", i));
         } catch (Exception e) {
             toast("Çizilemedi: " + e.getMessage());
             return;
@@ -166,24 +181,6 @@ public class MainActivity extends Activity {
         for (double[] c : s.coords) coords.put(new JSONArray().put(c[0]).put(c[1]));
         return new JSONObject().put("t", s.type).put("n", s.name).put("c", coords)
                 .put("l", s.lineColor).put("f", s.fillColor).put("w", s.width).put("m", mine);
-    }
-
-    private void ask(String title, double lat, double lng) {
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(String.format(Locale.US, "%.6f, %.6f", lat, lng))
-                .setPositiveButton("Yol tarifi", (d, w) -> navigate(lat, lng))
-                .setNegativeButton("Kapat", null)
-                .show();
-    }
-
-    private void longPress(double lat, double lng) {
-        new AlertDialog.Builder(this)
-                .setTitle("Bu nokta")
-                .setPositiveButton("Kaydet", (d, w) -> addPoint(lat, lng))
-                .setNeutralButton("Yol tarifi", (d, w) -> navigate(lat, lng))
-                .setNegativeButton("Kapat", null)
-                .show();
     }
 
     private void navigate(double lat, double lng) {
@@ -244,7 +241,7 @@ public class MainActivity extends Activity {
 
     private void located(Location l) {
         here = l;
-        js("setMe(" + l.getLatitude() + "," + l.getLongitude() + "," + centerOnFix + ")");
+        sendLocation(centerOnFix);
         if (ready) centerOnFix = false;
     }
 
@@ -255,19 +252,18 @@ public class MainActivity extends Activity {
             centerOnFix = true;
             toast("Konum bekleniyor. GPS açık mı?");
         } else {
-            js("setMe(" + here.getLatitude() + "," + here.getLongitude() + ",true)");
+            sendLocation(true);
         }
     }
 
-    private void saveMyLocation() {
-        if (!hasLocation()) requestLocation();
-        else if (here == null) toast("Konum bekleniyor. GPS açık mı?");
-        else addPoint(here.getLatitude(), here.getLongitude());
+    private void sendLocation(boolean center) {
+        js("setMe(" + here.getLatitude() + "," + here.getLongitude() + "," + center + ","
+                + (here.hasAltitude() ? here.getAltitude() : "null") + ")");
     }
 
     private void export() {
         if (myPoints.isEmpty()) {
-            toast("Önce nokta kaydedin (haritaya uzun basın)");
+            toast("Önce nokta kaydedin (haritaya dokunup Kaydet deyin)");
             return;
         }
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);

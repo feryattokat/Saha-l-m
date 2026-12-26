@@ -2,10 +2,15 @@
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <style>html,body,#map{margin:0;height:100%}
-#err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}</style>
-</head><body><div id="map"></div><div id="err"></div>
+#err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}
+#box{display:none;position:fixed;left:0;right:0;bottom:0;max-height:60%;overflow:auto;background:#fff;padding:10px 12px 14px;
+  font:15px/1.5 sans-serif;box-shadow:0 -2px 8px #0005;z-index:10}
+#text{white-space:pre-line;user-select:text}
+#btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#btns button{flex:1 0 28%;padding:10px 4px;font-size:14px;border:0;border-radius:6px;background:#1a73e8;color:#fff}</style>
+</head><body><div id="map"></div><div id="err"></div><div id="box"><div id="text"></div><div id="btns"></div></div>
 <script>
-var map, items = [], me, timer, lastLong = 0;
+var map, items = [], me, pin, request = 0, measuring = false, route = [], routeLine, routeDots = [];
 function fail(t) {
   var e = document.getElementById('err');
   e.style.display = 'block';
@@ -20,22 +25,113 @@ console.error = function () {
 window.gm_authFailure = function () {
   if (!document.getElementById('err').textContent) fail('Google harita anahtarı kabul edilmedi.');
 };
-function longPress(ll) {
-  if (Date.now() - lastLong < 1500) return;
-  lastLong = Date.now();
-  Android.longPress(ll.lat(), ll.lng());
+// --- panel ---
+function show(text, buttons) {
+  document.getElementById('text').textContent = text;
+  var bar = document.getElementById('btns');
+  bar.textContent = '';
+  buttons.forEach(function (b) {
+    var el = document.createElement('button');
+    el.textContent = b[0];
+    el.onclick = b[1];
+    bar.appendChild(el);
+  });
+  document.getElementById('box').style.display = 'block';
 }
+function closeBox() {
+  request++;
+  document.getElementById('box').style.display = 'none';
+  if (pin) pin.setMap(null);
+}
+// WGS84 -> UTM (6 derece dilim)
+function utm(lat, lng) {
+  var a = 6378137, f = 1 / 298.257223563, e2 = f * (2 - f), ep = e2 / (1 - e2), k = 0.9996, r = Math.PI / 180;
+  var zone = Math.min(60, Math.floor((lng + 180) / 6) + 1), p = lat * r;
+  var N = a / Math.sqrt(1 - e2 * Math.pow(Math.sin(p), 2)), T = Math.pow(Math.tan(p), 2);
+  var C = ep * Math.pow(Math.cos(p), 2), A = Math.cos(p) * (lng - (zone * 6 - 183)) * r;
+  var M = a * ((1 - e2 / 4 - 3 * e2 * e2 / 64 - 5 * e2 * e2 * e2 / 256) * p
+    - (3 * e2 / 8 + 3 * e2 * e2 / 32 + 45 * e2 * e2 * e2 / 1024) * Math.sin(2 * p)
+    + (15 * e2 * e2 / 256 + 45 * e2 * e2 * e2 / 1024) * Math.sin(4 * p)
+    - (35 * e2 * e2 * e2 / 3072) * Math.sin(6 * p));
+  var x = k * N * (A + (1 - T + C) * Math.pow(A, 3) / 6
+    + (5 - 18 * T + T * T + 72 * C - 58 * ep) * Math.pow(A, 5) / 120) + 500000;
+  var y = k * (M + N * Math.tan(p) * (A * A / 2 + (5 - T + 9 * C + 4 * C * C) * Math.pow(A, 4) / 24
+    + (61 - 58 * T + T * T + 600 * C - 330 * ep) * Math.pow(A, 6) / 720));
+  if (lat < 0) y += 10000000;
+  return {zone: zone + (lat < 0 ? '. dilim güney' : '. dilim kuzey'), x: x, y: y};
+}
+function info(name, lat, lng, mineIndex, gpsAlt) {
+  var id = ++request, u = utm(lat, lng);
+  var coords = lat.toFixed(6) + ', ' + lng.toFixed(6);
+  var base = (name || 'Seçilen nokta') + '\nEnlem, boylam: ' + coords
+    + '\nUTM ' + u.zone + ': Y(sağa) ' + u.x.toFixed(1) + '  X(yukarı) ' + u.y.toFixed(1)
+    + (gpsAlt == null ? '' : '\nGPS yüksekliği: ' + Math.round(gpsAlt) + ' m');
+  var full = base;
+  var buttons = [
+    ['Kaydet', function () { Android.savePoint(lat, lng); closeBox(); }],
+    ['Yol tarifi', function () { Android.navigate(lat, lng); }],
+    ['Kopyala', function () { Android.copy(full); }]];
+  if (mineIndex != null) buttons[0] = ['Sil', function () { Android.remove(mineIndex); closeBox(); }];
+  buttons.push(['Kapat', closeBox]);
+  show(base + '\nRakım: alınıyor...', buttons);
+  fetch('https://api.open-meteo.com/v1/elevation?latitude=' + lat + '&longitude=' + lng)
+    .then(function (r) { if (!r.ok) throw 0; return r.json(); })
+    .then(function (d) { return 'Rakım: ' + Math.round(d.elevation[0]) + ' m (yaklaşık)'; })
+    .catch(function () { return 'Rakım: alınamadı'; })
+    .then(function (line) {
+      if (id !== request) return;
+      full = base + '\n' + line;
+      document.getElementById('text').textContent = full;
+    });
+}
+function drop(ll) {
+  if (!pin) pin = new google.maps.Marker({zIndex: 998});
+  pin.setPosition(ll);
+  pin.setMap(map);
+  info('', ll.lat(), ll.lng());
+}
+// --- mesafe olcme ---
+function meters(a, b) {
+  var r = Math.PI / 180;
+  var h = Math.pow(Math.sin((b.lat - a.lat) * r / 2), 2)
+    + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.pow(Math.sin((b.lng - a.lng) * r / 2), 2);
+  return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
+}
+function nice(m) { return m < 1000 ? m.toFixed(1) + ' m' : (m / 1000).toFixed(3) + ' km'; }
+function showRoute() {
+  if (routeLine) routeLine.setMap(null);
+  routeDots.forEach(function (d) { d.setMap(null); });
+  routeLine = new google.maps.Polyline({map: map, path: route, clickable: false, strokeColor: '#ffb300', strokeWeight: 4});
+  routeDots = route.map(function (p) {
+    return new google.maps.Marker({map: map, position: p, clickable: false,
+      icon: {path: google.maps.SymbolPath.CIRCLE, scale: 5, fillColor: '#fff', fillOpacity: 1, strokeColor: '#e65100', strokeWeight: 3}});
+  });
+  var total = 0, last = 0;
+  for (var i = 1; i < route.length; i++) { last = meters(route[i - 1], route[i]); total += last; }
+  show('Mesafe ölçme: haritaya sırayla dokunun\nNokta sayısı: ' + route.length
+    + '\nSon parça: ' + nice(last) + '\nToplam (kuş uçuşu): ' + nice(total), [
+    ['Geri al', function () { route.pop(); showRoute(); }],
+    ['Temizle', function () { route = []; showRoute(); }],
+    ['Bitir', toggleMeasure]]);
+}
+function toggleMeasure() {
+  measuring = !measuring;
+  closeBox();
+  route = [];
+  if (measuring) showRoute();
+  else {
+    if (routeLine) routeLine.setMap(null);
+    routeDots.forEach(function (d) { d.setMap(null); });
+    routeDots = [];
+  }
+}
+function addRoute(ll) { route.push({lat: ll.lat(), lng: ll.lng()}); showRoute(); }
 function init() {
   map = new google.maps.Map(document.getElementById('map'), {
     center: {lat: 39, lng: 35.2}, zoom: 5, streetViewControl: false,
     mapTypeControl: false, fullscreenControl: false, gestureHandling: 'greedy', clickableIcons: false
   });
-  var cancel = function () { clearTimeout(timer); };
-  map.addListener('mousedown', function (e) { cancel(); timer = setTimeout(function () { longPress(e.latLng); }, 600); });
-  ['mouseup', 'dragstart', 'zoom_changed'].forEach(function (n) { map.addListener(n, cancel); });
-  map.addListener('contextmenu', function (e) { cancel(); longPress(e.latLng); });
-  document.addEventListener('touchstart', function (e) { if (e.touches.length > 1) cancel(); }, true);
-  document.addEventListener('touchend', cancel, true);
+  map.addListener('click', function (e) { if (measuring) addRoute(e.latLng); else drop(e.latLng); });
   Android.ready();
 }
 function css(c) {
@@ -61,7 +157,9 @@ function draw(shapes, zoom) {
     }
     o.addListener('click', function (e) {
       var p = s.t === 0 ? o.getPosition() : e.latLng;
-      Android.tap(s.n, p.lat(), p.lng());
+      if (measuring) { addRoute(p); return; }
+      if (pin) pin.setMap(null);
+      info(s.n, p.lat(), p.lng(), s.m ? s.i : null);
     });
     items.push(o);
     if (!s.m) { fileCount++; path.forEach(function (p) { bounds.extend(p); }); }
@@ -71,13 +169,17 @@ function draw(shapes, zoom) {
     else map.fitBounds(bounds, 40);
   }
 }
-function setMe(lat, lng, center) {
+function setMe(lat, lng, center, alt) {
   var p = {lat: lat, lng: lng};
   if (!me) me = new google.maps.Marker({map: map, clickable: false, zIndex: 999,
     icon: {path: google.maps.SymbolPath.CIRCLE, scale: 7, fillColor: '#1a73e8', fillOpacity: 1,
            strokeColor: '#fff', strokeWeight: 2}});
   me.setPosition(p);
-  if (center) { map.setCenter(p); if (map.getZoom() < 16) map.setZoom(16); }
+  if (center) {
+    map.setCenter(p);
+    if (map.getZoom() < 16) map.setZoom(16);
+    if (!measuring) { if (pin) pin.setMap(null); info('Konumum', lat, lng, null, alt); }
+  }
 }
 function nextType() {
   var t = ['roadmap', 'hybrid', 'terrain'];
