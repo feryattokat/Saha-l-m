@@ -1,0 +1,89 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<style>html,body,#map{margin:0;height:100%}
+#err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}</style>
+</head><body><div id="map"></div><div id="err"></div>
+<script>
+var map, items = [], me, timer, lastLong = 0;
+function fail(t) {
+  var e = document.getElementById('err');
+  e.style.display = 'block';
+  e.textContent = t;
+}
+var origError = console.error;
+console.error = function () {
+  var t = Array.prototype.join.call(arguments, ' ');
+  if (t.indexOf('Google Maps') >= 0) fail(t);
+  origError.apply(console, arguments);
+};
+window.gm_authFailure = function () {
+  if (!document.getElementById('err').textContent) fail('Google harita anahtarı kabul edilmedi.');
+};
+function longPress(ll) {
+  if (Date.now() - lastLong < 1500) return;
+  lastLong = Date.now();
+  Android.longPress(ll.lat(), ll.lng());
+}
+function init() {
+  map = new google.maps.Map(document.getElementById('map'), {
+    center: {lat: 39, lng: 35.2}, zoom: 5, streetViewControl: false,
+    mapTypeControl: false, fullscreenControl: false, gestureHandling: 'greedy', clickableIcons: false
+  });
+  var cancel = function () { clearTimeout(timer); };
+  map.addListener('mousedown', function (e) { cancel(); timer = setTimeout(function () { longPress(e.latLng); }, 600); });
+  ['mouseup', 'dragstart', 'zoom_changed'].forEach(function (n) { map.addListener(n, cancel); });
+  map.addListener('contextmenu', function (e) { cancel(); longPress(e.latLng); });
+  document.addEventListener('touchstart', function (e) { if (e.touches.length > 1) cancel(); }, true);
+  document.addEventListener('touchend', cancel, true);
+  Android.ready();
+}
+function css(c) {
+  return {color: '#' + ('000000' + (c & 0xffffff).toString(16)).slice(-6), opacity: (c >>> 24) / 255};
+}
+// shapes: [{t:0 nokta|1 cizgi|2 alan, n:ad, c:[[enlem,boylam]], l:renk, f:dolgu, w:kalinlik, m:benim noktam}]
+function draw(shapes, zoom) {
+  items.forEach(function (o) { o.setMap(null); });
+  items = [];
+  var bounds = new google.maps.LatLngBounds(), fileCount = 0;
+  shapes.forEach(function (s) {
+    var path = s.c.map(function (c) { return {lat: c[0], lng: c[1]}; }), o;
+    var line = css(s.l), fill = css(s.f);
+    if (s.t === 0) {
+      o = new google.maps.Marker({map: map, position: path[0], title: s.n,
+        icon: s.m ? 'https://maps.google.com/mapfiles/ms/icons/blue-dot.png' : null});
+    } else if (s.t === 1) {
+      o = new google.maps.Polyline({map: map, path: path, strokeColor: line.color,
+        strokeOpacity: line.opacity, strokeWeight: s.w});
+    } else {
+      o = new google.maps.Polygon({map: map, paths: path, strokeColor: line.color,
+        strokeOpacity: line.opacity, strokeWeight: s.w, fillColor: fill.color, fillOpacity: fill.opacity});
+    }
+    o.addListener('click', function (e) {
+      var p = s.t === 0 ? o.getPosition() : e.latLng;
+      Android.tap(s.n, p.lat(), p.lng());
+    });
+    items.push(o);
+    if (!s.m) { fileCount++; path.forEach(function (p) { bounds.extend(p); }); }
+  });
+  if (zoom && fileCount) {
+    if (bounds.getNorthEast().equals(bounds.getSouthWest())) { map.setCenter(bounds.getCenter()); map.setZoom(17); }
+    else map.fitBounds(bounds, 40);
+  }
+}
+function setMe(lat, lng, center) {
+  var p = {lat: lat, lng: lng};
+  if (!me) me = new google.maps.Marker({map: map, clickable: false, zIndex: 999,
+    icon: {path: google.maps.SymbolPath.CIRCLE, scale: 7, fillColor: '#1a73e8', fillOpacity: 1,
+           strokeColor: '#fff', strokeWeight: 2}});
+  me.setPosition(p);
+  if (center) { map.setCenter(p); if (map.getZoom() < 16) map.setZoom(16); }
+}
+function nextType() {
+  var t = ['roadmap', 'hybrid', 'terrain'];
+  map.setMapTypeId(t[(t.indexOf(map.getMapTypeId()) + 1) % 3]);
+}
+</script>
+<script async src="https://maps.googleapis.com/maps/api/js?key=__KEY__&language=tr&region=TR&loading=async&callback=init"
+  onerror="fail('Harita yüklenemedi. İnternet bağlantısını kontrol edin.')"></script>
+</body></html>

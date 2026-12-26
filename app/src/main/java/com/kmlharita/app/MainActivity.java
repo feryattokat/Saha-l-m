@@ -6,23 +6,35 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.*;
-import com.google.android.gms.maps.*;
-import com.google.android.gms.maps.model.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
-public class MainActivity extends Activity implements OnMapReadyCallback {
+public class MainActivity extends Activity {
     private static final int OPEN = 1, SAVE = 2, LOCATION = 3;
 
-    private MapView mapView;
-    private GoogleMap map;
+    private WebView web;
+    private boolean ready;
+    private Location here;
+    private boolean centerOnFix;
+    private final LocationListener listener = new LocationListener() {
+        @Override public void onLocationChanged(Location l) { located(l); }
+        @Override public void onStatusChanged(String p, int status, Bundle extras) { }
+        @Override public void onProviderEnabled(String p) { }
+        @Override public void onProviderDisabled(String p) { }
+    };
     private Uri pending;
     private List<Kml.Shape> fileShapes = new ArrayList<>();
     private final List<Kml.Shape> myPoints = new ArrayList<>();
@@ -36,19 +48,70 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
         root.setOrientation(LinearLayout.VERTICAL);
         LinearLayout bar = new LinearLayout(this);
         button(bar, "Aç", this::chooseFile);
-        button(bar, "Konumumu kaydet", this::saveMyLocation);
+        button(bar, "Konumum", this::showMyLocation);
+        button(bar, "Kaydet", this::saveMyLocation);
         button(bar, "Dışa aktar", this::export);
         button(bar, "Görünüm", this::nextMapType);
         root.addView(bar);
-        mapView = new MapView(this);
-        root.addView(mapView, new LinearLayout.LayoutParams(-1, 0, 1));
+        web = new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        web.addJavascriptInterface(new Bridge(), "Android");
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl()));
+                } catch (Exception ignored) { }
+                return true;
+            }
+        });
+        root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
 
         loadMyPoints();
         if (state == null) pending = getIntent().getData();
         else if (state.getString("file") != null) pending = Uri.parse(state.getString("file"));
-        mapView.onCreate(state == null ? null : state.getBundle("map"));
-        mapView.getMapAsync(this);
+        loadPage();
+        if (!hasLocation()) requestLocation();
+    }
+
+    private void loadPage() {
+        try (InputStream in = getAssets().open("map.html")) {
+            ByteArrayOutputStream html = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            for (int n; (n = in.read(buf)) != -1; ) html.write(buf, 0, n);
+            String key = getPackageManager()
+                    .getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA)
+                    .metaData.getString("com.google.android.geo.API_KEY");
+            web.loadDataWithBaseURL("https://appassets.androidplatform.net/",
+                    html.toString("UTF-8").replace("__KEY__", key), "text/html", "UTF-8", null);
+        } catch (Exception e) {
+            toast("Harita açılamadı: " + e.getMessage());
+        }
+    }
+
+    /** map.html buradaki metotlari arka plan is parcaciginda cagirir. */
+    private class Bridge {
+        @JavascriptInterface public void ready() {
+            runOnUiThread(() -> {
+                ready = true;
+                if (pending != null) open(pending); else draw(current != null);
+                if (here != null) js("setMe(" + here.getLatitude() + "," + here.getLongitude() + ",false)");
+            });
+        }
+
+        @JavascriptInterface public void tap(String name, double lat, double lng) {
+            runOnUiThread(() -> ask(title(name), lat, lng));
+        }
+
+        @JavascriptInterface public void longPress(double lat, double lng) {
+            runOnUiThread(() -> MainActivity.this.longPress(lat, lng));
+        }
+    }
+
+    private void js(String code) {
+        if (ready) web.evaluateJavascript(code, null);
     }
 
     private void button(LinearLayout bar, String label, Runnable action) {
@@ -57,23 +120,6 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
         b.setTextSize(11);
         b.setOnClickListener(v -> action.run());
         bar.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
-    }
-
-    @Override
-    public void onMapReady(GoogleMap googleMap) {
-        map = googleMap;
-        map.moveCamera(CameraUpdateFactory.newLatLngZoom(new LatLng(39.0, 35.2), 5));
-        map.getUiSettings().setZoomControlsEnabled(true);
-        map.getUiSettings().setCompassEnabled(true);
-        map.setOnMapLongClickListener(this::longPress);
-        map.setOnMarkerClickListener(m -> {
-            ask(title(m.getTag()), m.getPosition());
-            return true;
-        });
-        map.setOnPolylineClickListener(l -> ask(title(l.getTag()), l.getPoints().get(0)));
-        map.setOnPolygonClickListener(p -> ask(title(p.getTag()), p.getPoints().get(0)));
-        enableLocation(true);
-        if (pending != null) open(pending); else draw(false);
     }
 
     private static String title(Object tag) {
@@ -103,64 +149,45 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
     }
 
     private void draw(boolean zoom) {
-        if (map == null) return;
-        map.clear();
-        LatLngBounds.Builder bounds = new LatLngBounds.Builder();
-        for (Kml.Shape s : fileShapes) {
-            List<LatLng> pts = new ArrayList<>();
-            for (double[] c : s.coords) {
-                LatLng p = new LatLng(c[0], c[1]);
-                pts.add(p);
-                bounds.include(p);
-            }
-            if (s.type == Kml.POINT) {
-                map.addMarker(new MarkerOptions().position(pts.get(0))).setTag(s.name);
-            } else if (s.type == Kml.LINE) {
-                map.addPolyline(new PolylineOptions().addAll(pts).color(s.lineColor)
-                        .width(s.width * 2).clickable(true)).setTag(s.name);
-            } else {
-                map.addPolygon(new PolygonOptions().addAll(pts).strokeColor(s.lineColor)
-                        .fillColor(s.fillColor).strokeWidth(s.width).clickable(true)).setTag(s.name);
-            }
+        if (!ready) return;
+        JSONArray all = new JSONArray();
+        try {
+            for (Kml.Shape s : fileShapes) all.put(json(s, false));
+            for (Kml.Shape s : myPoints) all.put(json(s, true));
+        } catch (Exception e) {
+            toast("Çizilemedi: " + e.getMessage());
+            return;
         }
-        for (Kml.Shape s : myPoints) {
-            map.addMarker(new MarkerOptions()
-                    .position(new LatLng(s.coords.get(0)[0], s.coords.get(0)[1]))
-                    .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE)))
-                    .setTag(s.name);
-        }
-        if (zoom && !fileShapes.isEmpty()) {
-            LatLngBounds b = bounds.build();
-            mapView.post(() -> {
-                if (b.northeast.equals(b.southwest)) {
-                    map.animateCamera(CameraUpdateFactory.newLatLngZoom(b.northeast, 17));
-                } else {
-                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(b, 80));
-                }
-            });
-        }
+        js("draw(" + all + "," + zoom + ")");
     }
 
-    private void ask(String title, LatLng p) {
+    private static JSONObject json(Kml.Shape s, boolean mine) throws Exception {
+        JSONArray coords = new JSONArray();
+        for (double[] c : s.coords) coords.put(new JSONArray().put(c[0]).put(c[1]));
+        return new JSONObject().put("t", s.type).put("n", s.name).put("c", coords)
+                .put("l", s.lineColor).put("f", s.fillColor).put("w", s.width).put("m", mine);
+    }
+
+    private void ask(String title, double lat, double lng) {
         new AlertDialog.Builder(this)
                 .setTitle(title)
-                .setMessage(String.format(Locale.US, "%.6f, %.6f", p.latitude, p.longitude))
-                .setPositiveButton("Yol tarifi", (d, w) -> navigate(p))
+                .setMessage(String.format(Locale.US, "%.6f, %.6f", lat, lng))
+                .setPositiveButton("Yol tarifi", (d, w) -> navigate(lat, lng))
                 .setNegativeButton("Kapat", null)
                 .show();
     }
 
-    private void longPress(LatLng p) {
+    private void longPress(double lat, double lng) {
         new AlertDialog.Builder(this)
                 .setTitle("Bu nokta")
-                .setPositiveButton("Kaydet", (d, w) -> addPoint(p))
-                .setNeutralButton("Yol tarifi", (d, w) -> navigate(p))
+                .setPositiveButton("Kaydet", (d, w) -> addPoint(lat, lng))
+                .setNeutralButton("Yol tarifi", (d, w) -> navigate(lat, lng))
                 .setNegativeButton("Kapat", null)
                 .show();
     }
 
-    private void navigate(LatLng p) {
-        String dest = p.latitude + "," + p.longitude;
+    private void navigate(double lat, double lng) {
+        String dest = lat + "," + lng;
         Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + dest));
         i.setPackage("com.google.android.apps.maps");
         try {
@@ -175,7 +202,7 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
         }
     }
 
-    private void addPoint(LatLng p) {
+    private void addPoint(double lat, double lng) {
         EditText name = new EditText(this);
         name.setText("Nokta " + (myPoints.size() + 1));
         new AlertDialog.Builder(this)
@@ -184,7 +211,7 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
                 .setPositiveButton("Kaydet", (d, w) -> {
                     Kml.Shape s = new Kml.Shape();
                     s.name = name.getText().toString();
-                    s.coords.add(new double[]{p.latitude, p.longitude});
+                    s.coords.add(new double[]{lat, lng});
                     myPoints.add(s);
                     storeMyPoints();
                     draw(false);
@@ -198,40 +225,44 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
                 || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void enableLocation(boolean request) {
-        if (hasLocation()) {
-            if (map != null) map.setMyLocationEnabled(true);
-        } else if (request) {
-            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION);
+    private void requestLocation() {
+        requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION);
+    }
+
+    private void startLocation() {
+        if (!hasLocation()) return;
+        LocationManager lm = getSystemService(LocationManager.class);
+        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+            try {
+                Location last = lm.getLastKnownLocation(provider);
+                if (last != null && here == null) located(last);
+                lm.requestLocationUpdates(provider, 3000, 3, listener);
+            } catch (SecurityException | IllegalArgumentException ignored) { }
+        }
+    }
+
+    private void located(Location l) {
+        here = l;
+        js("setMe(" + l.getLatitude() + "," + l.getLongitude() + "," + centerOnFix + ")");
+        if (ready) centerOnFix = false;
+    }
+
+    private void showMyLocation() {
+        if (!hasLocation()) {
+            requestLocation();
+        } else if (here == null) {
+            centerOnFix = true;
+            toast("Konum bekleniyor. GPS açık mı?");
+        } else {
+            js("setMe(" + here.getLatitude() + "," + here.getLongitude() + ",true)");
         }
     }
 
     private void saveMyLocation() {
-        if (!hasLocation()) {
-            enableLocation(true);
-            return;
-        }
-        LocationManager lm = getSystemService(LocationManager.class);
-        if (Build.VERSION.SDK_INT >= 30) {
-            String provider = lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                    ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
-            toast("Konum alınıyor...");
-            lm.getCurrentLocation(provider, null, getMainExecutor(), this::useLocation);
-        } else {
-            Location best = null;
-            for (String provider : lm.getProviders(true)) {
-                Location l = lm.getLastKnownLocation(provider);
-                if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
-            }
-            useLocation(best);
-        }
-    }
-
-    private void useLocation(Location l) {
-        if (isFinishing()) return;
-        if (l == null) toast("Konum bulunamadı. GPS açık mı?");
-        else addPoint(new LatLng(l.getLatitude(), l.getLongitude()));
+        if (!hasLocation()) requestLocation();
+        else if (here == null) toast("Konum bekleniyor. GPS açık mı?");
+        else addPoint(here.getLatitude(), here.getLongitude());
     }
 
     private void export() {
@@ -275,11 +306,7 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
     }
 
     private void nextMapType() {
-        if (map == null) return;
-        int t = map.getMapType();
-        map.setMapType(t == GoogleMap.MAP_TYPE_NORMAL ? GoogleMap.MAP_TYPE_HYBRID
-                : t == GoogleMap.MAP_TYPE_HYBRID ? GoogleMap.MAP_TYPE_TERRAIN
-                : GoogleMap.MAP_TYPE_NORMAL);
+        js("nextType()");
     }
 
     private void toast(String s) {
@@ -290,7 +317,7 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
     protected void onActivityResult(int request, int result, Intent data) {
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == OPEN) {
-            if (map != null) open(data.getData()); else pending = data.getData();
+            if (ready) open(data.getData()); else pending = data.getData();
         } else if (request == SAVE) {
             write(data.getData());
         }
@@ -298,29 +325,39 @@ public class MainActivity extends Activity implements OnMapReadyCallback {
 
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
-        if (request == LOCATION) enableLocation(false);
+        if (request == LOCATION) startLocation();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent.getData() == null) return;
-        if (map != null) open(intent.getData()); else pending = intent.getData();
+        if (ready) open(intent.getData()); else pending = intent.getData();
     }
 
-    @Override protected void onStart() { super.onStart(); mapView.onStart(); }
-    @Override protected void onResume() { super.onResume(); mapView.onResume(); }
-    @Override protected void onPause() { mapView.onPause(); super.onPause(); }
-    @Override protected void onStop() { mapView.onStop(); super.onStop(); }
-    @Override protected void onDestroy() { mapView.onDestroy(); super.onDestroy(); }
-    @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+        startLocation();
+    }
+
+    @Override
+    protected void onPause() {
+        getSystemService(LocationManager.class).removeUpdates(listener);
+        web.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        web.destroy();
+        super.onDestroy();
+    }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        Bundle m = new Bundle();
-        mapView.onSaveInstanceState(m);
-        out.putBundle("map", m);
         if (current != null) out.putString("file", current.toString());
     }
 }
