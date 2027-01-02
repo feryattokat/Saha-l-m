@@ -4,7 +4,7 @@
 <style>html,body,#map{margin:0;height:100%}
 #err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}
 #alt{position:fixed;left:8px;top:8px;padding:6px 10px;background:#fff;border-radius:6px;box-shadow:0 1px 4px #0006;font:bold 16px sans-serif;z-index:8}
-#acc{display:none;position:fixed;right:8px;top:8px;padding:6px 10px;border-radius:6px;box-shadow:0 1px 4px #0006;font:bold 14px sans-serif;z-index:8}
+#acc{display:none;white-space:pre-line;text-align:right;position:fixed;right:8px;top:8px;padding:6px 10px;border-radius:6px;box-shadow:0 1px 4px #0006;font:bold 14px sans-serif;z-index:8}
 #cross{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);font:28px/1 sans-serif;color:#d32f2f;pointer-events:none;z-index:7}
 #credit{display:none;position:fixed;left:8px;top:46px;padding:2px 6px;background:#fffc;font:11px sans-serif;z-index:8}
 #box{display:none;position:fixed;left:0;right:0;bottom:0;max-height:60%;overflow:auto;background:#fff;padding:10px 12px 14px;
@@ -228,13 +228,18 @@ function draw(shapes, zoom) {
     else map.fitBounds(bounds, 40);
   }
 }
-function setMe(lat, lng, center, alt, acc) {
-  var chip = document.getElementById('acc');
-  if (acc != null) {
-    chip.style.display = 'block';
-    chip.textContent = 'Konum hatası: ±' + Math.round(acc) + ' m';
-    chip.style.background = acc <= 8 ? '#c8e6c9' : acc <= 15 ? '#fff3cd' : '#ffcdd2';
-  }
+var fix = null, sats = null;
+function showAccuracy() {
+  var chip = document.getElementById('acc'), lines = [];
+  if (fix) lines.push((fix.gps ? 'GPS' : 'Wi-Fi/şebeke') + ' hatası: ±' + Math.round(fix.acc) + ' m');
+  if (sats) lines.push('Uydu: ' + sats[0] + ' / ' + sats[1]);
+  chip.style.display = 'block';
+  chip.textContent = lines.join('\n');
+  chip.style.background = !fix ? '#fff' : fix.acc <= 8 ? '#c8e6c9' : fix.acc <= 15 ? '#fff3cd' : '#ffcdd2';
+}
+function setSats(used, seen) { sats = [used, seen]; showAccuracy(); }
+function setMe(lat, lng, center, alt, acc, gps) {
+  if (acc != null) { fix = {acc: acc, gps: gps}; showAccuracy(); }
   var p = {lat: lat, lng: lng};
   if (!me) me = new google.maps.Marker({map: map, clickable: false, zIndex: 999,
     icon: {path: google.maps.SymbolPath.CIRCLE, scale: 7, fillColor: '#1a73e8', fillOpacity: 1,

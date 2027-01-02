@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.provider.OpenableColumns;
+import android.location.GnssStatus;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -34,6 +35,13 @@ public class MainActivity extends Activity {
     private Location here;
     private boolean centerOnFix;
     private long lastGps; // son GPS olcumunun zamani (acilistan beri ms)
+    private final GnssStatus.Callback gnss = new GnssStatus.Callback() {
+        @Override public void onSatelliteStatusChanged(GnssStatus status) {
+            int used = 0;
+            for (int i = 0; i < status.getSatelliteCount(); i++) if (status.usedInFix(i)) used++;
+            js("setSats(" + used + "," + status.getSatelliteCount() + ")");
+        }
+    };
     private final LocationListener listener = new LocationListener() {
         @Override public void onLocationChanged(Location l) { located(l); }
         @Override public void onStatusChanged(String p, int status, Bundle extras) { }
@@ -364,6 +372,10 @@ public class MainActivity extends Activity {
     private void startLocation() {
         if (!hasLocation()) return;
         LocationManager lm = getSystemService(LocationManager.class);
+        try {
+            lm.unregisterGnssStatusCallback(gnss);
+            lm.registerGnssStatusCallback(gnss, new android.os.Handler(android.os.Looper.getMainLooper()));
+        } catch (SecurityException ignored) { }
         for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
             try {
                 Location last = lm.getLastKnownLocation(provider);
@@ -401,7 +413,8 @@ public class MainActivity extends Activity {
     private void sendLocation(boolean center) {
         js("setMe(" + here.getLatitude() + "," + here.getLongitude() + "," + center + ","
                 + (here.hasAltitude() ? here.getAltitude() : "null") + ","
-                + (here.hasAccuracy() ? here.getAccuracy() : "null") + ")");
+                + (here.hasAccuracy() ? here.getAccuracy() : "null") + ","
+                + LocationManager.GPS_PROVIDER.equals(here.getProvider()) + ")");
     }
 
     private void export() {
@@ -489,6 +502,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         getSystemService(LocationManager.class).removeUpdates(listener);
+        getSystemService(LocationManager.class).unregisterGnssStatusCallback(gnss);
         web.onPause();
         super.onPause();
     }
