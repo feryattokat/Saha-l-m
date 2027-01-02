@@ -7,6 +7,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -38,7 +40,11 @@ public class MainActivity extends Activity {
         @Override public void onProviderDisabled(String p) { }
     };
     private Uri pending;
-    private List<Kml.Shape> fileShapes = new ArrayList<>();
+    /** Dosya adi -> okunmus ogeler. Dosyalar uygulamanin kendi klasorunde durur. */
+    private final Map<String, List<Kml.Shape>> layers = new TreeMap<>();
+    private final Set<String> hidden = new HashSet<>();
+    private String zoomTo;
+    private boolean zoomAll;
     private final List<Kml.Shape> myPoints = new ArrayList<>();
 
     @Override
@@ -49,7 +55,8 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         LinearLayout bar = new LinearLayout(this);
-        button(bar, "Aç", this::chooseFile);
+        button(bar, "KML ekle", this::chooseFile);
+        button(bar, "Katmanlar", this::showLayers);
         button(bar, "Konumum", this::showMyLocation);
         button(bar, "Ölç", () -> js("toggleMeasure()"));
         button(bar, "Dışa aktar", this::export);
@@ -72,8 +79,11 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         loadMyPoints();
-        if (state == null) pending = getIntent().getData();
-        else if (state.getString("file") != null) pending = Uri.parse(state.getString("file"));
+        loadLayers();
+        zoomAll = true;
+        if (state == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            pending = getIntent().getData();
+        }
         loadPage();
         if (!hasLocation()) requestLocation();
     }
@@ -98,7 +108,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void ready() {
             runOnUiThread(() -> {
                 ready = true;
-                if (pending != null) open(pending); else draw(current != null);
+                if (pending != null) addLayer(pending); else draw();
                 if (here != null) sendLocation(false);
             });
         }
@@ -124,7 +134,7 @@ public class MainActivity extends Activity {
                 if (index < 0 || index >= myPoints.size()) return;
                 myPoints.remove(index);
                 storeMyPoints();
-                draw(false);
+                draw();
             });
         }
     }
@@ -137,6 +147,10 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setTextSize(11);
+        b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(2, b.getPaddingTop(), 2, b.getPaddingBottom());
         b.setOnClickListener(v -> action.run());
         bar.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
     }
@@ -145,35 +159,154 @@ public class MainActivity extends Activity {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(i, OPEN);
     }
 
-    private Uri current;
+    private File layerDir() {
+        File dir = new File(getFilesDir(), "layers");
+        dir.mkdirs();
+        return dir;
+    }
 
-    private void open(Uri uri) {
-        pending = null;
-        try (InputStream in = getContentResolver().openInputStream(uri)) {
-            fileShapes = Kml.read(in);
-            current = uri;
-            draw(true);
-            toast(fileShapes.isEmpty() ? "Dosyada gösterilecek öğe yok"
-                    : fileShapes.size() + " öğe açıldı");
-        } catch (Exception e) {
-            toast("Dosya açılamadı: " + e.getMessage());
+    private void loadLayers() {
+        hidden.addAll(getPreferences(MODE_PRIVATE).getStringSet("hidden", new HashSet<>()));
+        File[] files = layerDir().listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            try (InputStream in = new FileInputStream(f)) {
+                layers.put(f.getName(), Kml.read(in));
+            } catch (Exception e) {
+                toast(f.getName() + " okunamadı");
+            }
         }
     }
 
-    private void draw(boolean zoom) {
+    private void storeHidden() {
+        getPreferences(MODE_PRIVATE).edit().putStringSet("hidden", new HashSet<>(hidden)).apply();
+    }
+
+    private String displayName(Uri uri) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) { }
+        if (name == null) name = uri.getLastPathSegment();
+        if (name == null) name = "katman.kml";
+        name = name.replaceAll("[/\\\\\u0000]", "_");
+        if (name.length() > 80) name = name.substring(name.length() - 80);
+        if (name.startsWith(".")) name = "_" + name;
+        return name;
+    }
+
+    /** Dosyayi kopyalar, boylece silinene kadar katman olarak kalir. */
+    private void addLayer(Uri uri) {
+        pending = null;
+        String name = displayName(uri);
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            ByteArrayOutputStream copy = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) != -1; ) {
+                copy.write(buf, 0, n);
+                if (copy.size() > 20 * 1024 * 1024) throw new IOException("Dosya çok büyük (en fazla 20 MB)");
+            }
+            List<Kml.Shape> shapes = Kml.read(new ByteArrayInputStream(copy.toByteArray()));
+            if (shapes.isEmpty()) {
+                toast(name + ": gösterilecek öğe yok");
+                draw();
+                return;
+            }
+            try (OutputStream out = new FileOutputStream(new File(layerDir(), name))) {
+                copy.writeTo(out);
+            }
+            layers.put(name, shapes);
+            hidden.remove(name);
+            storeHidden();
+            zoomTo = name;
+            draw();
+            toast(name + " katmanlara eklendi");
+        } catch (Exception e) {
+            toast(name + " açılamadı: " + e.getMessage());
+            draw();
+        }
+    }
+
+    private void showLayers() {
+        if (layers.isEmpty()) {
+            toast("Henüz katman yok. \"KML ekle\" düğmesine basın.");
+            return;
+        }
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(24, 8, 24, 8);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Katmanlar")
+                .setView(scroll)
+                .setPositiveButton("Kapat", null)
+                .create();
+        for (String name : layers.keySet()) {
+            LinearLayout row = new LinearLayout(this);
+            CheckBox box = new CheckBox(this);
+            box.setText(name);
+            box.setChecked(!hidden.contains(name));
+            box.setOnCheckedChangeListener((v, on) -> {
+                if (on) hidden.remove(name); else hidden.add(name);
+                storeHidden();
+                draw();
+            });
+            row.addView(box, new LinearLayout.LayoutParams(0, -2, 1));
+            Button go = new Button(this);
+            go.setText("Git");
+            go.setOnClickListener(v -> {
+                hidden.remove(name);
+                storeHidden();
+                zoomTo = name;
+                draw();
+                dialog.dismiss();
+            });
+            row.addView(go, new LinearLayout.LayoutParams(-2, -2));
+            Button delete = new Button(this);
+            delete.setText("Sil");
+            delete.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("Katman silinsin mi?")
+                    .setMessage(name)
+                    .setPositiveButton("Sil", (d, w) -> {
+                        new File(layerDir(), name).delete();
+                        layers.remove(name);
+                        hidden.remove(name);
+                        storeHidden();
+                        draw();
+                        dialog.dismiss();
+                        if (!layers.isEmpty()) showLayers();
+                    })
+                    .setNegativeButton("Vazgeç", null)
+                    .show());
+            row.addView(delete, new LinearLayout.LayoutParams(-2, -2));
+            list.addView(row);
+        }
+        dialog.show();
+    }
+
+    private void draw() {
         if (!ready) return;
         JSONArray all = new JSONArray();
         try {
-            for (Kml.Shape s : fileShapes) all.put(json(s, false));
+            for (Map.Entry<String, List<Kml.Shape>> layer : layers.entrySet()) {
+                if (hidden.contains(layer.getKey())) continue;
+                boolean zoom = zoomTo != null ? zoomTo.equals(layer.getKey()) : zoomAll;
+                for (Kml.Shape s : layer.getValue()) all.put(json(s, false).put("z", zoom));
+            }
             for (int i = 0; i < myPoints.size(); i++) all.put(json(myPoints.get(i), true).put("i", i));
         } catch (Exception e) {
             toast("Çizilemedi: " + e.getMessage());
             return;
         }
-        js("draw(" + all + "," + zoom + ")");
+        zoomTo = null;
+        zoomAll = false;
+        js("draw(" + all + ",true)");
     }
 
     private static JSONObject json(Kml.Shape s, boolean mine) throws Exception {
@@ -211,7 +344,7 @@ public class MainActivity extends Activity {
                     s.coords.add(new double[]{lat, lng});
                     myPoints.add(s);
                     storeMyPoints();
-                    draw(false);
+                    draw();
                 })
                 .setNegativeButton("Vazgeç", null)
                 .show();
@@ -311,10 +444,15 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
-        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (result != RESULT_OK || data == null) return;
         if (request == OPEN) {
-            if (ready) open(data.getData()); else pending = data.getData();
-        } else if (request == SAVE) {
+            ClipData many = data.getClipData();
+            if (many != null) {
+                for (int i = 0; i < many.getItemCount(); i++) addLayer(many.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                addLayer(data.getData());
+            }
+        } else if (request == SAVE && data.getData() != null) {
             write(data.getData());
         }
     }
@@ -328,7 +466,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent.getData() == null) return;
-        if (ready) open(intent.getData()); else pending = intent.getData();
+        if (ready) addLayer(intent.getData()); else pending = intent.getData();
     }
 
     @Override
@@ -354,6 +492,5 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        if (current != null) out.putString("file", current.toString());
     }
 }

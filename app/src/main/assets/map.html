@@ -162,7 +162,7 @@ function draw(shapes, zoom) {
       info(s.n, p.lat(), p.lng(), s.m ? s.i : null);
     });
     items.push(o);
-    if (!s.m) { fileCount++; path.forEach(function (p) { bounds.extend(p); }); }
+    if (s.z) { fileCount++; path.forEach(function (p) { bounds.extend(p); }); }
   });
   if (zoom && fileCount) {
     if (bounds.getNorthEast().equals(bounds.getSouthWest())) { map.setCenter(bounds.getCenter()); map.setZoom(17); }
