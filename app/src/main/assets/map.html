@@ -3,14 +3,15 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <style>html,body,#map{margin:0;height:100%}
 #err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}
+#credit{display:none;position:fixed;left:8px;top:8px;padding:2px 6px;background:#fffc;font:11px sans-serif;z-index:8}
 #box{display:none;position:fixed;left:0;right:0;bottom:0;max-height:60%;overflow:auto;background:#fff;padding:10px 12px 14px;
   font:15px/1.5 sans-serif;box-shadow:0 -2px 8px #0005;z-index:10}
 #text{white-space:pre-line;user-select:text}
 #btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 #btns button{flex:1 0 28%;padding:10px 4px;font-size:14px;border:0;border-radius:6px;background:#1a73e8;color:#fff}</style>
-</head><body><div id="map"></div><div id="err"></div><div id="box"><div id="text"></div><div id="btns"></div></div>
+</head><body><div id="map"></div><div id="err"></div><div id="credit">Jeoloji: Macrostrat ve veri sağlayıcıları (CC BY 4.0)</div><div id="box"><div id="text"></div><div id="btns"></div></div>
 <script>
-var map, items = [], me, pin, request = 0, measuring = false, route = [], routeLine, routeDots = [];
+var map, items = [], me, pin, request = 0, measuring = false, geology = null, heights = {}, route = [], routeLine, routeDots = [];
 function fail(t) {
   var e = document.getElementById('err');
   e.style.display = 'block';
@@ -60,6 +61,32 @@ function utm(lat, lng) {
   if (lat < 0) y += 10000000;
   return {zone: zone + (lat < 0 ? '. dilim güney' : '. dilim kuzey'), x: x, y: y};
 }
+// koordinatlarin rakimlari; en fazla 100 nokta, sonuc saklanir
+function elevations(points) {
+  var keys = points.map(function (p) { return p.lat.toFixed(6) + ',' + p.lng.toFixed(6); });
+  var missing = points.filter(function (p, i) { return heights[keys[i]] === undefined; }).slice(0, 100);
+  var done = function () { return keys.map(function (k) { return heights[k]; }); };
+  if (!missing.length) return Promise.resolve(done());
+  var list = function (f) { return missing.map(function (p) { return p[f].toFixed(6); }).join(','); };
+  return fetch('https://api.open-meteo.com/v1/elevation?latitude=' + list('lat') + '&longitude=' + list('lng'))
+    .then(function (r) { if (!r.ok) throw 0; return r.json(); })
+    .then(function (d) {
+      missing.forEach(function (p, i) { heights[p.lat.toFixed(6) + ',' + p.lng.toFixed(6)] = d.elevation[i]; });
+      return done();
+    });
+}
+function rock(lat, lng) {
+  return fetch('https://macrostrat.org/api/v2/geologic_units/map?lat=' + lat + '&lng=' + lng)
+    .then(function (r) { if (!r.ok) throw 0; return r.json(); })
+    .then(function (d) {
+      var u = d.success.data[0];
+      if (!u) return 'Jeoloji: bu noktada veri yok';
+      return 'Jeoloji: ' + (u.name || u.strat_name || 'adsız birim')
+        + (u.lith ? '\nKaya türü: ' + u.lith : '')
+        + (u.b_age != null && u.t_age != null ? '\nYaş: ' + u.t_age + ' - ' + u.b_age + ' milyon yıl' : '');
+    })
+    .catch(function () { return 'Jeoloji: alınamadı'; });
+}
 function info(name, lat, lng, mineIndex, gpsAlt) {
   var id = ++request, u = utm(lat, lng);
   var coords = lat.toFixed(6) + ', ' + lng.toFixed(6);
@@ -73,16 +100,19 @@ function info(name, lat, lng, mineIndex, gpsAlt) {
     ['Kopyala', function () { Android.copy(full); }]];
   if (mineIndex != null) buttons[0] = ['Sil', function () { Android.remove(mineIndex); closeBox(); }];
   buttons.push(['Kapat', closeBox]);
-  show(base + '\nRakım: alınıyor...', buttons);
-  fetch('https://api.open-meteo.com/v1/elevation?latitude=' + lat + '&longitude=' + lng)
-    .then(function (r) { if (!r.ok) throw 0; return r.json(); })
-    .then(function (d) { return 'Rakım: ' + Math.round(d.elevation[0]) + ' m (yaklaşık)'; })
-    .catch(function () { return 'Rakım: alınamadı'; })
-    .then(function (line) {
-      if (id !== request) return;
-      full = base + '\n' + line;
-      document.getElementById('text').textContent = full;
-    });
+  show(base, buttons);
+  var height = 'Rakım: alınıyor...', layer = geology ? 'Jeoloji: alınıyor...' : '';
+  var update = function () {
+    if (id !== request) return;
+    full = base + '\n' + height + (layer ? '\n' + layer : '');
+    document.getElementById('text').textContent = full;
+  };
+  update();
+  elevations([{lat: lat, lng: lng}])
+    .then(function (h) { height = 'Rakım: ' + Math.round(h[0]) + ' m (yaklaşık)'; })
+    .catch(function () { height = 'Rakım: alınamadı'; })
+    .then(update);
+  if (geology) rock(lat, lng).then(function (t) { layer = t; update(); });
 }
 function drop(ll) {
   if (!pin) pin = new google.maps.Marker({zIndex: 998});
@@ -108,11 +138,24 @@ function showRoute() {
   });
   var total = 0, last = 0;
   for (var i = 1; i < route.length; i++) { last = meters(route[i - 1], route[i]); total += last; }
-  show('Mesafe ölçme: haritaya sırayla dokunun\nNokta sayısı: ' + route.length
-    + '\nSon parça: ' + nice(last) + '\nToplam (kuş uçuşu): ' + nice(total), [
+  var text = 'Mesafe ölçme: haritaya sırayla dokunun\nNokta sayısı: ' + route.length
+    + '\nSon parça: ' + nice(last) + '\nToplam (kuş uçuşu): ' + nice(total);
+  show(text, [
     ['Geri al', function () { route.pop(); showRoute(); }],
     ['Temizle', function () { route = []; showRoute(); }],
     ['Bitir', toggleMeasure]]);
+  var id = ++request;
+  if (!route.length) return;
+  var points = route.length > 100 ? [route[0], route[route.length - 1]] : route.slice();
+  elevations(points).then(function (h) {
+    var a = Math.round(h[0]), b = Math.round(h[h.length - 1]);
+    var t = '\nİlk nokta rakımı: ' + a + ' m\nSon nokta rakımı: ' + b + ' m';
+    if (h.length > 1) t += '\nYükseklik farkı: ' + (b - a) + ' m'
+      + '\nEn alçak / en yüksek nokta: ' + Math.round(Math.min.apply(null, h)) + ' / ' + Math.round(Math.max.apply(null, h)) + ' m';
+    return t;
+  }).catch(function () { return '\nRakım: alınamadı'; }).then(function (t) {
+    if (id === request) document.getElementById('text').textContent = text + t;
+  });
 }
 function toggleMeasure() {
   measuring = !measuring;
@@ -182,8 +225,23 @@ function setMe(lat, lng, center, alt) {
   }
 }
 function nextType() {
-  var t = ['roadmap', 'hybrid', 'terrain'];
-  map.setMapTypeId(t[(t.indexOf(map.getMapTypeId()) + 1) % 3]);
+  if (geology) {
+    map.overlayMapTypes.clear();
+    geology = null;
+    map.setMapTypeId('roadmap');
+  } else if (map.getMapTypeId() === 'roadmap') map.setMapTypeId('hybrid');
+  else if (map.getMapTypeId() === 'hybrid') map.setMapTypeId('terrain');
+  else {
+    geology = new google.maps.ImageMapType({
+      tileSize: new google.maps.Size(256, 256), opacity: 0.55, maxZoom: 18, name: 'Jeoloji',
+      getTileUrl: function (c, z) {
+        var n = 1 << z;
+        return c.y < 0 || c.y >= n ? null : 'https://tiles.macrostrat.org/carto/' + z + '/' + (((c.x % n) + n) % n) + '/' + c.y + '.png';
+      }
+    });
+    map.overlayMapTypes.push(geology);
+  }
+  document.getElementById('credit').style.display = geology ? 'block' : 'none';
 }
 </script>
 <script async src="https://maps.googleapis.com/maps/api/js?key=__KEY__&language=tr&region=TR&loading=async&callback=init"
