@@ -7,8 +7,8 @@ android {
         applicationId 'com.kmlharita.app'
         minSdk 24
         targetSdk 34
-        versionCode 5
-        versionName '2.2'
+        versionCode 6
+        versionName '2.3'
         manifestPlaceholders = [MAPS_API_KEY: System.getenv('MAPS_API_KEY') ?: 'AIzaSyBZ4pQ0J1nfxH7n75zdBfKjjCJZ49L77WM']
     }
     signingConfigs {

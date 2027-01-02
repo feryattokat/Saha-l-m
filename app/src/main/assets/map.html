@@ -3,13 +3,15 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <style>html,body,#map{margin:0;height:100%}
 #err{display:none;position:fixed;left:8px;right:8px;top:8px;padding:10px;background:#fff3cd;font:14px sans-serif;z-index:9}
-#credit{display:none;position:fixed;left:8px;top:8px;padding:2px 6px;background:#fffc;font:11px sans-serif;z-index:8}
+#alt{position:fixed;left:8px;top:8px;padding:6px 10px;background:#fff;border-radius:6px;box-shadow:0 1px 4px #0006;font:bold 16px sans-serif;z-index:8}
+#cross{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);font:28px/1 sans-serif;color:#d32f2f;pointer-events:none;z-index:7}
+#credit{display:none;position:fixed;left:8px;top:46px;padding:2px 6px;background:#fffc;font:11px sans-serif;z-index:8}
 #box{display:none;position:fixed;left:0;right:0;bottom:0;max-height:60%;overflow:auto;background:#fff;padding:10px 12px 14px;
   font:15px/1.5 sans-serif;box-shadow:0 -2px 8px #0005;z-index:10}
 #text{white-space:pre-line;user-select:text}
 #btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 #btns button{flex:1 0 28%;padding:10px 4px;font-size:14px;border:0;border-radius:6px;background:#1a73e8;color:#fff}</style>
-</head><body><div id="map"></div><div id="err"></div><div id="credit">Jeoloji: Macrostrat ve veri sağlayıcıları (CC BY 4.0)</div><div id="box"><div id="text"></div><div id="btns"></div></div>
+</head><body><div id="map"></div><div id="err"></div><div id="alt">Rakım: -</div><div id="cross">+</div><div id="credit">Jeoloji: Macrostrat ve veri sağlayıcıları (CC BY 4.0)</div><div id="box"><div id="text"></div><div id="btns"></div></div>
 <script>
 var map, items = [], me, pin, request = 0, measuring = false, geology = null, heights = {}, route = [], routeLine, routeDots = [];
 function fail(t) {
@@ -74,6 +76,18 @@ function elevations(points) {
       missing.forEach(function (p, i) { heights[p.lat.toFixed(6) + ',' + p.lng.toFixed(6)] = d.elevation[i]; });
       return done();
     });
+}
+// ekranin ortasindaki (+) noktanin rakimi
+var altTimer, altRequest = 0;
+function centerHeight() {
+  clearTimeout(altTimer);
+  altTimer = setTimeout(function () {
+    var c = map.getCenter(), id = ++altRequest, el = document.getElementById('alt');
+    elevations([{lat: c.lat(), lng: c.lng()}])
+      .then(function (h) { return 'Rakım (+): ' + Math.round(h[0]) + ' m'; })
+      .catch(function () { return 'Rakım: alınamadı'; })
+      .then(function (t) { if (id === altRequest) el.textContent = t; });
+  }, 600);
 }
 function rock(lat, lng) {
   return fetch('https://macrostrat.org/api/v2/geologic_units/map?lat=' + lat + '&lng=' + lng)
@@ -175,6 +189,7 @@ function init() {
     mapTypeControl: false, fullscreenControl: false, gestureHandling: 'greedy', clickableIcons: false
   });
   map.addListener('click', function (e) { if (measuring) addRoute(e.latLng); else drop(e.latLng); });
+  map.addListener('idle', centerHeight);
   Android.ready();
 }
 function css(c) {
