@@ -33,6 +33,7 @@ public class MainActivity extends Activity {
     private boolean ready;
     private Location here;
     private boolean centerOnFix;
+    private long lastGps; // son GPS olcumunun zamani (acilistan beri ms)
     private final LocationListener listener = new LocationListener() {
         @Override public void onLocationChanged(Location l) { located(l); }
         @Override public void onStatusChanged(String p, int status, Bundle extras) { }
@@ -366,13 +367,21 @@ public class MainActivity extends Activity {
         for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
             try {
                 Location last = lm.getLastKnownLocation(provider);
-                if (last != null && here == null) located(last);
-                lm.requestLocationUpdates(provider, 3000, 3, listener);
+                if (last != null && (here == null || (last.getTime() >= here.getTime() - 15000
+                        && last.getAccuracy() < here.getAccuracy()))) located(last);
+                // en kucuk mesafe 0: dururken de olcum gelsin ve hassasiyet iyilessin
+                lm.requestLocationUpdates(provider, 1000, 0, listener);
             } catch (SecurityException | IllegalArgumentException ignored) { }
         }
     }
 
     private void located(Location l) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (LocationManager.GPS_PROVIDER.equals(l.getProvider())) {
+            lastGps = now;
+        } else if (lastGps != 0 && now - lastGps < 20000) {
+            return; // GPS calisirken kaba sebeke konumunu kullanma
+        }
         here = l;
         sendLocation(centerOnFix);
         if (ready) centerOnFix = false;
@@ -391,7 +400,8 @@ public class MainActivity extends Activity {
 
     private void sendLocation(boolean center) {
         js("setMe(" + here.getLatitude() + "," + here.getLongitude() + "," + center + ","
-                + (here.hasAltitude() ? here.getAltitude() : "null") + ")");
+                + (here.hasAltitude() ? here.getAltitude() : "null") + ","
+                + (here.hasAccuracy() ? here.getAccuracy() : "null") + ")");
     }
 
     private void export() {
